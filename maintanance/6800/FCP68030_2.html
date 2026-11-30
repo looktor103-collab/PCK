@@ -554,12 +554,13 @@ const MAINTENANCE_API_KEY = 'YWKvNwzgKfHgT2Z8DjuCCKlQ2XNa2wzm';
 // แบบ exponential backoff — ข้อมูลอยู่ใน localStorage ปลอดภัยเสมอไม่ว่าจะซิงก์สำเร็จหรือไม่
 let dirtyKeys = new Set();
 try { dirtyKeys = new Set(JSON.parse(localStorage.getItem('fcp_dirty') || '[]')); } catch(e){}
-const syncTimers = {}, retryDelay = {}, syncing = {};
+const syncTimers = {}, retryDelay = {}, syncing = {}, editVer = {}, rerun = {};
 
 function persistDirty() { localStorage.setItem('fcp_dirty', JSON.stringify([...dirtyKeys])); }
 function unmk(key) { const m = key.match(/^fcp_(\d+)_(\d+)$/); return { year:+m[1], month:+m[2] }; }
 
 function markDirty(key) {
+  editVer[key] = (editVer[key] || 0) + 1;
   dirtyKeys.add(key); persistDirty(); updateSyncIndicator();
   markCloudDirty(key);
   scheduleSync(key, 4000);
@@ -756,8 +757,10 @@ function buildPayload(key) {
 
 async function syncKey(key, opts) {
   opts = opts || {};
-  if (syncing[key]) return;
+  // ถ้ากำลังซิงก์อยู่ ให้คิวรอบถัดไปไว้ (ไม่ทิ้งคำขอ — เดิมกดปุ่มตอนซิงก์อยู่จะค้าง "กำลังส่ง" เฉยๆ)
+  if (syncing[key]) { rerun[key] = rerun[key] || {}; if (opts.manual) rerun[key].manual = true; return; }
   syncing[key] = true;
+  const sentVer = editVer[key] || 0;
   updateSyncIndicator();
 
   const ctrl  = new AbortController();
@@ -781,7 +784,10 @@ async function syncKey(key, opts) {
     catch(pe) { throw new Error('ตอบกลับไม่ใช่ JSON: ' + text.slice(0,120)); }
     if (j.status !== 'ok') throw new Error(j.message || 'Apps Script ตอบว่า error');
 
-    dirtyKeys.delete(key); persistDirty(); retryDelay[key] = 0;
+    // ลบสถานะค้างซิงก์เฉพาะเมื่อไม่มีการแก้ไขใหม่ระหว่างส่ง
+    if ((editVer[key] || 0) === sentVer) dirtyKeys.delete(key);
+    else rerun[key] = rerun[key] || {};
+    persistDirty(); retryDelay[key] = 0;
     if (opts.manual) {
       showToast('✅ บันทึกลง Google Drive/Sheets สำเร็จ!', 4000);
       const gsStatus = document.getElementById('gsStatus');
@@ -806,6 +812,7 @@ async function syncKey(key, opts) {
   } finally {
     syncing[key] = false;
     updateSyncIndicator();
+    if (rerun[key]) { const o = rerun[key]; delete rerun[key]; clearTimeout(syncTimers[key]); syncKey(key, o); }
   }
 }
 
@@ -869,121 +876,113 @@ const GS_CODE = `// วางโค้ดนี้ใน Google Sheet F-CP-68030
 // แล้วคัดลอก Web app URL มาใส่ในฟอร์ม
 
 function doPost(e) {
+  // กันสองคำขอเขียน sheet เดียวกันพร้อมกัน (autosync + sendBeacon + กดปุ่ม)
+  var lock = LockService.getScriptLock();
+  lock.waitLock(25000);
   try {
     var data = JSON.parse(e.postData.contents);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetName = data.sheetLabel;   // เช่น "ส.ค. 2569"
+    var NC = 32;
 
-    // ชื่อ Sheet tab = ชื่อเดือน เช่น "ส.ค. 2569"
-    var sheetName = data.sheetLabel;
-
-    // หา Sheet ที่มีอยู่ หรือสร้างใหม่
     var sh = ss.getSheetByName(sheetName);
     if (!sh) {
       sh = ss.insertSheet(sheetName);
     } else {
-      sh.clearContents();
-      sh.clearFormats();
+      // ลบรูปลายเซ็นเก่าทิ้ง — clearContents/clearFormats ไม่ลบรูป
+      // ถ้าไม่ลบ รูปจะซ้อนสะสมทุกครั้งที่ซิงก์ ทำให้ช้าลงเรื่อยๆ
+      sh.getImages().forEach(function (img) { img.remove(); });
+      sh.clear();
     }
 
-    // เคลียร์เซลล์ที่ merge ไว้ทั้งหมดก่อนเขียนข้อมูล (ต้องทำก่อนเขียนค่า/สี เสมอ
-    // ไม่งั้น Sheets จะ error "ตรึงคอลัมน์ที่มีเฉพาะบางส่วนของเซลล์ที่ผสาน")
-    var maxR = Math.max(sh.getMaxRows(), 60);
-    var maxC = Math.max(sh.getMaxColumns(), 32);
-    sh.getRange(1, 1, maxR, maxC).breakApart();
-
-    // แถวที่ 1: หัวข้อ
-    sh.getRange(1, 1).setValue('F-CP-68030  แบบบันทึกตารางการบำรุงรักษาเครื่อง cobas 6800 V2.0 system');
-    sh.getRange(1, 1, 1, 32).setBackground('#f8fafc').setFontWeight('bold');
-
-    // แถวที่ 2: Serial No และเดือน
-    sh.getRange(2, 1).setValue('Serial NO: ' + (data.serialNo || ''));
-    sh.getRange(2, 15).setValue('ประจำเดือน: ' + sheetName);
-
-    // แถวที่ 3: Header คอลัมน์ รายการ | 1 | 2 | ... | 31
-    var headerRow = ['รายการ'];
-    for (var d = 1; d <= 31; d++) { headerRow.push(d); }
-    sh.getRange(3, 1, 1, 32).setValues([headerRow]);
-
-    // จัดรูปแบบ header
-    var headerRange = sh.getRange(3, 1, 1, 32);
-    headerRange.setBackground('#1a3c6e');
-    headerRange.setFontColor('#ffffff');
-    headerRange.setFontWeight('bold');
-    headerRange.setHorizontalAlignment('center');
-
-    // แถวข้อมูล tasks
     var tasks = data.tasks;
     var nDays = data.days.length;
-    var rowNum = 4;
+    var checks = data.checks || {};
+    var notes = (data.notes || []).filter(function (n) { return n && n.text; });
 
-    for (var i = 0; i < tasks.length; i++) {
-      var row = [tasks[i].label];
-      for (var d2 = 1; d2 <= 31; d2++) {
-        if (d2 <= nDays) {
-          row.push(data.checks[tasks[i].key + '_' + d2] || '');
-        } else {
-          row.push('');  // วันที่ไม่มีในเดือนนั้น
-        }
-      }
-      sh.getRange(rowNum, 1, 1, 32).setValues([row]);
+    var perfRow  = 4 + tasks.length;        // แถว Perform by
+    var noteHdr  = perfRow + 2;             // "Additional Note :"
+    var totalRows = noteHdr + 2 + notes.length;
 
-      // เซลล์ที่มี / ทำสีเขียว
-      for (var d3 = 1; d3 <= nDays; d3++) {
-        if (data.checks[tasks[i].key + '_' + d3] === '/') {
-          sh.getRange(rowNum, d3 + 1).setBackground('#ceead6');
-        }
-      }
-      // วันที่เกินเดือนทำสีเทา
-      if (nDays < 31) {
-        sh.getRange(rowNum, nDays + 2, 1, 31 - nDays).setBackground('#efefef');
-      }
-      rowNum++;
+    if (sh.getMaxRows() < totalRows) sh.insertRowsAfter(sh.getMaxRows(), totalRows - sh.getMaxRows());
+    if (sh.getMaxColumns() < NC) sh.insertColumnsAfter(sh.getMaxColumns(), NC - sh.getMaxColumns());
+    sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+
+    // สร้างตารางค่า/สี/ตัวหนา ทั้งหมดในหน่วยความจำ แล้วเขียนทีเดียว (เร็วกว่าเขียนทีละเซลล์มาก)
+    var vals = [], bg = [], fw = [], fc = [];
+    for (var r = 0; r < totalRows; r++) {
+      vals.push(new Array(NC).fill(''));
+      bg.push(new Array(NC).fill(null));
+      fw.push(new Array(NC).fill('normal'));
+      fc.push(new Array(NC).fill('#000000'));
     }
 
-    // Perform by row (ว่าง + แทรกรูปลายเซ็น)
-    var performRow = ['Perform by (ลายเซ็น)'];
-    for (var d4 = 1; d4 <= 31; d4++) { performRow.push(''); }
-    sh.getRange(rowNum, 1, 1, 32).setValues([performRow]);
-    sh.getRange(rowNum, 1, 1, 32).setBackground('#fef7e0');
-    sh.getRange(rowNum, 1).setFontWeight('bold');
-    sh.setRowHeight(rowNum, 40);
+    // แถว 1: หัวข้อ
+    vals[0][0] = 'F-CP-68030  แบบบันทึกตารางการบำรุงรักษาเครื่อง cobas 6800 V2.0 system';
+    bg[0].fill('#f8fafc'); fw[0].fill('bold');
 
+    // แถว 2: Serial / เดือน
+    vals[1][0]  = 'Serial NO: ' + (data.serialNo || '');
+    vals[1][14] = 'ประจำเดือน: ' + sheetName;
+
+    // แถว 3: header
+    vals[2][0] = 'รายการ';
+    for (var d = 1; d <= 31; d++) vals[2][d] = d;
+    bg[2].fill('#1a3c6e'); fc[2].fill('#ffffff'); fw[2].fill('bold');
+
+    // แถว tasks
+    for (var i = 0; i < tasks.length; i++) {
+      var ri = 3 + i;
+      vals[ri][0] = tasks[i].label;
+      for (var d2 = 1; d2 <= 31; d2++) {
+        if (d2 > nDays) { bg[ri][d2] = '#efefef'; continue; }
+        var v = checks[tasks[i].key + '_' + d2] || '';
+        vals[ri][d2] = v;
+        if (v === '/') bg[ri][d2] = '#ceead6';
+      }
+    }
+
+    // แถว Perform by
+    var pr = perfRow - 1;
+    vals[pr][0] = 'Perform by (ลายเซ็น)';
+    bg[pr].fill('#fef7e0'); fw[pr][0] = 'bold';
+
+    // Additional Note
+    var nh = noteHdr - 1;
+    vals[nh][0] = 'Additional Note :'; fw[nh][0] = 'bold';
+    vals[nh + 1][0] = '#'; vals[nh + 1][1] = 'บันทึกเพิ่มเติม';
+    bg[nh + 1][0] = bg[nh + 1][1] = '#e8f0fe';
+    fw[nh + 1][0] = fw[nh + 1][1] = 'bold';
+    for (var k = 0; k < notes.length; k++) {
+      vals[nh + 2 + k][0] = notes[k].no;
+      vals[nh + 2 + k][1] = notes[k].text;
+    }
+
+    var all = sh.getRange(1, 1, totalRows, NC);
+    all.setValues(vals);
+    all.setBackgrounds(bg);
+    all.setFontWeights(fw);
+    all.setFontColors(fc);
+    sh.getRange(3, 1, 1, NC).setHorizontalAlignment('center');
+
+    sh.setRowHeight(perfRow, 40);
+    sh.setColumnWidth(1, 280);
+    sh.setColumnWidths(2, 31, 32);
+
+    // รูปลายเซ็น
     var sigs = data.sigs || {};
     for (var d5 = 1; d5 <= nDays; d5++) {
       var sigData = sigs[d5];
-      if (sigData) {
-        try {
-          var commaIdx = sigData.indexOf(',');
-          var b64 = commaIdx >= 0 ? sigData.substring(commaIdx + 1) : sigData;
-          var sigBlob = Utilities.newBlob(Utilities.base64Decode(b64), 'image/png', 'sig_' + d5 + '.png');
-          var img = sh.insertImage(sigBlob, d5 + 1, rowNum);
-          img.setWidth(26).setHeight(36);
-        } catch (imgErr) {
-          // ข้ามรูปที่เสีย ไม่ให้กระทบข้อมูลแถวอื่น
-        }
+      if (!sigData) continue;
+      try {
+        var commaIdx = sigData.indexOf(',');
+        var b64 = commaIdx >= 0 ? sigData.substring(commaIdx + 1) : sigData;
+        var sigBlob = Utilities.newBlob(Utilities.base64Decode(b64), 'image/png', 'sig_' + d5 + '.png');
+        sh.insertImage(sigBlob, d5 + 1, perfRow).setWidth(26).setHeight(36);
+      } catch (imgErr) {
+        // ข้ามรูปที่เสีย ไม่ให้กระทบข้อมูลแถวอื่น
       }
     }
-    rowNum += 2;
-
-    // Additional Note
-    sh.getRange(rowNum, 1).setValue('Additional Note :');
-    sh.getRange(rowNum, 1).setFontWeight('bold');
-    rowNum++;
-    sh.getRange(rowNum, 1, 1, 2).setValues([['#', 'บันทึกเพิ่มเติม']]);
-    sh.getRange(rowNum, 1, 1, 2).setBackground('#e8f0fe').setFontWeight('bold');
-    rowNum++;
-
-    var notes = data.notes || [];
-    for (var k = 0; k < notes.length; k++) {
-      if (notes[k].text) {
-        sh.getRange(rowNum, 1, 1, 2).setValues([[notes[k].no, notes[k].text]]);
-        rowNum++;
-      }
-    }
-
-    // ปรับความกว้างคอลัมน์
-    sh.setColumnWidth(1, 280);
-    for (var c = 2; c <= 32; c++) { sh.setColumnWidth(c, 32); }
 
     return ContentService
       .createTextOutput(JSON.stringify({ status: 'ok', sheet: sheetName }))
@@ -993,6 +992,8 @@ function doPost(e) {
     return ContentService
       .createTextOutput(JSON.stringify({ status: 'error', message: err.toString() }))
       .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
   }
 }`;
 
