@@ -788,7 +788,10 @@ async function syncKey(key, opts) {
     if ((editVer[key] || 0) === sentVer) dirtyKeys.delete(key);
     else rerun[key] = rerun[key] || {};
     persistDirty(); retryDelay[key] = 0;
-    if (opts.manual) {
+    if (opts.manual && !(j.v >= 2)) {
+      showToast('⚠️ ส่งสำเร็จ แต่ Apps Script ยังเป็นเวอร์ชันเก่า — ลายเซ็นเก่าจะค้าง กรุณาวางโค้ดใหม่แล้ว Deploy → New version', 10000);
+      document.getElementById('gsStatus').innerHTML = '<span class="gs-err">⚠️ Apps Script ที่ Deploy อยู่ยังเป็นเวอร์ชันเก่า (ลายเซ็นเก่าไม่ถูกลบ) — กด "📥 ดาวน์โหลด Apps Script" วางทับโค้ดเดิม แล้ว Deploy → Manage deployments → Edit → New version</span>';
+    } else if (opts.manual) {
       showToast('✅ บันทึกลง Google Drive/Sheets สำเร็จ!', 4000);
       const gsStatus = document.getElementById('gsStatus');
       gsStatus.innerHTML = '<span class="gs-ok">✅ ส่งสำเร็จ — sheet: <b>' + j.sheet + '</b> (' + new Date().toLocaleTimeString('th-TH') + ')</span>';
@@ -875,6 +878,8 @@ const GS_CODE = `// วางโค้ดนี้ใน Google Sheet F-CP-68030
 // Deploy → New deployment → Web App → Execute as: Me, Access: Anyone
 // แล้วคัดลอก Web app URL มาใส่ในฟอร์ม
 
+var GS_VERSION = 2;
+
 function doPost(e) {
   // กันสองคำขอเขียน sheet เดียวกันพร้อมกัน (autosync + sendBeacon + กดปุ่ม)
   var lock = LockService.getScriptLock();
@@ -891,14 +896,16 @@ function doPost(e) {
     } else {
       // ลบรูปลายเซ็นเก่าทิ้ง — clearContents/clearFormats ไม่ลบรูป
       // ถ้าไม่ลบ รูปจะซ้อนสะสมทุกครั้งที่ซิงก์ ทำให้ช้าลงเรื่อยๆ
-      sh.getImages().forEach(function (img) { img.remove(); });
+      var oldImgs = sh.getImages();
+      for (var oi = 0; oi < oldImgs.length; oi++) oldImgs[oi].remove();
       sh.clear();
     }
 
     var tasks = data.tasks;
     var nDays = data.days.length;
     var checks = data.checks || {};
-    var notes = (data.notes || []).filter(function (n) { return n && n.text; });
+    var notes = [];
+    for (var ni = 0; ni < (data.notes || []).length; ni++) { if (data.notes[ni] && data.notes[ni].text) notes.push(data.notes[ni]); }
 
     var perfRow  = 4 + tasks.length;        // แถว Perform by
     var noteHdr  = perfRow + 2;             // "Additional Note :"
@@ -909,17 +916,19 @@ function doPost(e) {
     sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
 
     // สร้างตารางค่า/สี/ตัวหนา ทั้งหมดในหน่วยความจำ แล้วเขียนทีเดียว (เร็วกว่าเขียนทีละเซลล์มาก)
+    function rowOf(v) { var a = []; for (var c = 0; c < NC; c++) a.push(v); return a; }
+    function fillRow(a, v) { for (var c = 0; c < a.length; c++) a[c] = v; }
     var vals = [], bg = [], fw = [], fc = [];
     for (var r = 0; r < totalRows; r++) {
-      vals.push(new Array(NC).fill(''));
-      bg.push(new Array(NC).fill(null));
-      fw.push(new Array(NC).fill('normal'));
-      fc.push(new Array(NC).fill('#000000'));
+      vals.push(rowOf(''));
+      bg.push(rowOf(null));
+      fw.push(rowOf('normal'));
+      fc.push(rowOf('#000000'));
     }
 
     // แถว 1: หัวข้อ
     vals[0][0] = 'F-CP-68030  แบบบันทึกตารางการบำรุงรักษาเครื่อง cobas 6800 V2.0 system';
-    bg[0].fill('#f8fafc'); fw[0].fill('bold');
+    fillRow(bg[0], '#f8fafc'); fillRow(fw[0], 'bold');
 
     // แถว 2: Serial / เดือน
     vals[1][0]  = 'Serial NO: ' + (data.serialNo || '');
@@ -928,7 +937,7 @@ function doPost(e) {
     // แถว 3: header
     vals[2][0] = 'รายการ';
     for (var d = 1; d <= 31; d++) vals[2][d] = d;
-    bg[2].fill('#1a3c6e'); fc[2].fill('#ffffff'); fw[2].fill('bold');
+    fillRow(bg[2], '#1a3c6e'); fillRow(fc[2], '#ffffff'); fillRow(fw[2], 'bold');
 
     // แถว tasks
     for (var i = 0; i < tasks.length; i++) {
@@ -945,7 +954,7 @@ function doPost(e) {
     // แถว Perform by
     var pr = perfRow - 1;
     vals[pr][0] = 'Perform by (ลายเซ็น)';
-    bg[pr].fill('#fef7e0'); fw[pr][0] = 'bold';
+    fillRow(bg[pr], '#fef7e0'); fw[pr][0] = 'bold';
 
     // Additional Note
     var nh = noteHdr - 1;
@@ -985,7 +994,7 @@ function doPost(e) {
     }
 
     return ContentService
-      .createTextOutput(JSON.stringify({ status: 'ok', sheet: sheetName }))
+      .createTextOutput(JSON.stringify({ status: 'ok', sheet: sheetName, v: GS_VERSION }))
       .setMimeType(ContentService.MimeType.JSON);
 
   } catch (err) {
