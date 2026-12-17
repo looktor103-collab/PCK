@@ -1060,10 +1060,17 @@ function xlsxCol(obj, name){
   const key = Object.keys(obj).find(k=>xlsxNorm(k).startsWith(target));
   return key!==undefined ? obj[key] : undefined;
 }
+// คืนค่าเป็น DD/MM/YYYY (ค.ศ.) เสมอ — QCloud รุ่นใหม่ส่งออกเป็นข้อความปี พ.ศ. พร้อมเวลา เช่น "11/12/2569 15:06:00"
 function xlsxDateStr(v){
-  if(v instanceof Date)
-    return `${String(v.getDate()).padStart(2,'0')}/${String(v.getMonth()+1).padStart(2,'0')}/${v.getFullYear()}`;
-  return String(v==null?'':v).trim();
+  const dmy = (d,mo,y) => `${String(d).padStart(2,'0')}/${String(mo).padStart(2,'0')}/${y>2400 ? y-543 : y}`;
+  if(v instanceof Date) return dmy(v.getDate(), v.getMonth()+1, v.getFullYear());
+  const s = String(v==null?'':v).trim();
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ ,T]|$)/);
+  return m ? dmy(+m[1], +m[2], +m[3]) : s;
+}
+// คอลัมน์ระดับ Control: "Level" (รุ่นเดิม) หรือ "Control_Level" (รุ่นใหม่)
+function xlsxLevel(r){
+  return String(xlsxCol(r,'level') ?? xlsxCol(r,'controllevel') ?? '').trim();
 }
 function xlsxLabCode(r){
   const v = String(xlsxCol(r,'labcode') ?? '').trim();
@@ -1094,10 +1101,11 @@ async function parseQCloudXLSX(file){
     return parseQCloudPeerGroupWorkbook(wb, reportDate);
   const rawSheet = wb.worksheets.find(ws => {
     const hdr = (ws.getRow(1).values||[]).slice(1).map(xlsxNorm);
-    return ['date','level','reagentlot'].every(k => hdr.includes(k)) && hdr.some(h => h.startsWith('log'));
+    return ['date','reagentlot'].every(k => hdr.includes(k)) && (hdr.includes('level') || hdr.includes('controllevel'))
+      && hdr.some(h => h.startsWith('log'));
   });
   if(!rawSheet)
-    throw new Error('ไฟล์ Excel นี้ไม่ตรงกับรูปแบบที่รองรับ — ต้องเป็น QCloud Peer Group Comparison หรือ QC Data (คอลัมน์ Date, Level, Reagent Lot, Log₁₀)');
+    throw new Error('ไฟล์ Excel นี้ไม่ตรงกับรูปแบบที่รองรับ — ต้องเป็น QCloud Peer Group Comparison หรือ QC Data (คอลัมน์ Date, Level หรือ Control_Level, Reagent Lot, Log₁₀)');
   return parseQCloudRawDataSheet(rawSheet, reportDate);
 }
 
@@ -1162,7 +1170,7 @@ function parseQCloudRawDataSheet(ws, reportDate){
   const byLot = new Map();
   const payloadRuns = [], labCodes = [];
   xlsxReadRows(ws).forEach(r=>{
-    const level = String(xlsxCol(r,'level')||'').toLowerCase();
+    const level = xlsxLevel(r).toLowerCase();
     if(level!=='hpc' && level!=='lpc') return;
     const reagentLot = String(xlsxCol(r,'reagentlot')||'').trim() || 'Unknown';
     const controlLot = String(xlsxCol(r,'controllot')||'').trim();
