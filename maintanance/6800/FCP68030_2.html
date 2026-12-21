@@ -544,7 +544,7 @@ function exportJSON() {
 }
 
 // ── APPS SCRIPT URL (ฝังตรงนี้ — ไม่แสดงในหน้าเว็บ) ──────
-const SHEETS_URL = 'https://script.google.com/macros/s/AKfycby55KDh2BmEEpxWlp8uY4NeTMu9_3ExIlYYd6JSeRMiyjXXsr1xXVkEil8bLi6jhuZ3qA/exec';
+const SHEETS_URL = 'https://script.google.com/macros/s/AKfycbwiuZ9eLrGAH40t0ilCP3sE83XM5QpA-0-1Azj3rRtDLKC3syc1beg0PVRATJz-qu8ZGQ/exec';
 const MAINTENANCE_API = 'https://splab-iqc-api.looktor103.workers.dev/api/maintenance';
 const MAINTENANCE_API_KEY = 'YWKvNwzgKfHgT2Z8DjuCCKlQ2XNa2wzm';
 
@@ -574,6 +574,19 @@ const cloudTimers = {}, cloudRetryDelay = {}, cloudSyncing = {};
 let cloudReady = false;
 let cloudLoading = false;
 let cloudLoadTimer = null;
+
+// รวมข้อมูลเดือนเดียวกันจาก 2 แหล่ง (ค่าในเครื่องชนะเมื่อขัดกัน) — ใช้แทนการเขียนทับ
+// เดิม: เครื่องที่ข้อมูลเก่า/ไม่ครบ แต่ค้างสถานะ "ยังไม่ซิงก์" จะส่งข้อมูลของตัวเองทับของบน Cloudflare จนหาย
+function mergeD(remote, local) {
+  remote = remote || {}; local = local || {};
+  const hasNote = ns => (ns || []).some(n => n && n.text);
+  return {
+    serial: local.serial || remote.serial || '',
+    checks: Object.assign({}, remote.checks || {}, local.checks || {}),
+    sigs:   Object.assign({}, remote.sigs || {}, local.sigs || {}),
+    notes:  hasNote(local.notes) ? local.notes : (remote.notes || local.notes || []),
+  };
+}
 
 function persistCloudDirty() {
   localStorage.setItem('fcp_cloud_dirty', JSON.stringify([...cloudDirtyKeys]));
@@ -642,8 +655,15 @@ async function syncCloudRecord(key) {
           return;
         }
       } else {
-        localStorage.setItem(key, JSON.stringify(result.current.data));
+        const cur = result.current.data || {};
+        const merged = mergeD(cur, getD(key));
+        localStorage.setItem(key, JSON.stringify(merged));
         if (months[curIdx] && mk(months[curIdx].year, months[curIdx].month) === key) renderForm();
+        if (JSON.stringify(merged) !== JSON.stringify(mergeD(cur, {}))) {
+          // ในเครื่องมีข้อมูลที่บน Cloudflare ยังไม่มี → ส่งชุดที่รวมแล้วขึ้นไปใหม่
+          markCloudDirty(key);
+          return;
+        }
       }
       cloudDirtyKeys.delete(key);
       delete cloudUpdatedAt[key];
@@ -697,9 +717,14 @@ async function loadCloudRecords() {
     months = mergeMonthLists(localMonths, remoteMonths);
     localStorage.setItem('fcp_months', JSON.stringify(months));
 
+    const sameAsRemote = new Set();
     for (const [key, record] of remoteRecords) {
-      if (key === 'fcp_months' || dirty.has(key) || !/^fcp_\d{4}_(0[1-9]|1[0-2])$/.test(key)) continue;
-      localStorage.setItem(key, JSON.stringify(record.data));
+      if (key === 'fcp_months' || !/^fcp_\d{4}_(0[1-9]|1[0-2])$/.test(key)) continue;
+      if (!dirty.has(key)) { localStorage.setItem(key, JSON.stringify(record.data)); continue; }
+      // เครื่องนี้มีการแก้ไขค้างอยู่ → รวมกับของบน Cloudflare (ไม่เขียนทับ)
+      const merged = mergeD(record.data, getD(key));
+      localStorage.setItem(key, JSON.stringify(merged));
+      if (JSON.stringify(merged) === JSON.stringify(mergeD(record.data, {}))) sameAsRemote.add(key);
     }
 
     let selectedIndex = selectedMonth ? months.findIndex(x => x.year === selectedMonth.year && x.month === selectedMonth.month) : -1;
@@ -718,8 +743,14 @@ async function loadCloudRecords() {
     if (remoteMonthJson !== mergedMonthJson) cloudDirtyKeys.add('fcp_months');
 
     for (const key of Object.keys(localStorage)) {
-      if (/^fcp_\d{4}_(0[1-9]|1[0-2])$/.test(key) && (!remoteRecords.has(key) || dirty.has(key))) cloudDirtyKeys.add(key);
+      if (!/^fcp_\d{4}_(0[1-9]|1[0-2])$/.test(key)) continue;
+      if (sameAsRemote.has(key)) { cloudDirtyKeys.delete(key); delete cloudUpdatedAt[key]; continue; }
+      if (!remoteRecords.has(key) || dirty.has(key)) {
+        cloudDirtyKeys.add(key);
+        cloudUpdatedAt[key] = new Date().toISOString();   // ชุดที่รวมแล้วใหม่กว่าของบน Cloudflare
+      }
     }
+    localStorage.setItem('fcp_cloud_updated_at', JSON.stringify(cloudUpdatedAt));
     persistCloudDirty();
     renderTabs();
     renderForm();
@@ -760,6 +791,12 @@ async function syncKey(key, opts) {
   opts = opts || {};
   // ถ้ากำลังซิงก์อยู่ ให้คิวรอบถัดไปไว้ (ไม่ทิ้งคำขอ — เดิมกดปุ่มตอนซิงก์อยู่จะค้าง "กำลังส่ง" เฉยๆ)
   if (syncing[key]) { rerun[key] = rerun[key] || {}; if (opts.manual) rerun[key].manual = true; return; }
+  // รอให้โหลด/รวมข้อมูลจาก Cloudflare ก่อน ไม่งั้นข้อมูลเก่าในเครื่องจะถูกส่งไปทับชีตบน Google Sheets
+  if (!cloudReady) {
+    if (opts.manual) showToast('⏳ กำลังโหลดข้อมูลจาก Cloudflare — จะส่งขึ้น Google Sheets ให้อัตโนมัติเมื่อพร้อม', 4000);
+    scheduleSync(key, 5000);
+    return;
+  }
   syncing[key] = true;
   const sentVer = editVer[key] || 0;
   updateSyncIndicator();
@@ -853,7 +890,7 @@ window.addEventListener('online', () => {
 
 // ปิดแท็บ/สลับแอป → ยิงข้อมูลที่ค้างซิงก์แบบ best-effort ผ่าน sendBeacon
 function flushDirtyBeacon() {
-  if (!navigator.sendBeacon) return;
+  if (!navigator.sendBeacon || !cloudReady) return;
   dirtyKeys.forEach(key => {
     try {
       const blob = new Blob([JSON.stringify(buildPayload(key))], { type: 'text/plain;charset=utf-8' });
